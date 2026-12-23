@@ -1,0 +1,8 @@
+const firebaseConfig = {
+  apiKey: "AIzaSyCJf5ZREG672cCKTkWzL0ZyqJrXTb5XJYE",
+  authDomain: "maceio-2027.firebaseapp.com",
+  projectId: "maceio-2027",
+  storageBucket: "maceio-2027.firebasestorage.app",
+  messagingSenderId: "688162211314",
+  appId: "1:688162211314:web:74790a9c45b905feead76b"
+};
