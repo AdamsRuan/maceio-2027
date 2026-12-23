@@ -1,0 +1,201 @@
+# Confere todo dia a tábua de marés da Marinha e atualiza mares.json
+name: Atualizar marés
+on:
+  schedule:
+    - cron: '17 9 * * *'   # 06h17 em Maceió
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/mares.yml']
+permissions:
+  contents: write
+concurrency: mares
+jobs:
+  mares:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install pdfplumber==0.11.4
+      - name: Baixar e conferir a tábua
+        run: |
+          cat > /tmp/tabua.py <<'FIM_DO_SCRIPT'
+          # Baixa a tábua oficial da Marinha (Porto de Maceió, 2027), confere e grava mares.json
+          import datetime as dt, io, json, os, re, ssl, subprocess, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
+          import pdfplumber
+          PAGINA = "https://www.marinha.mil.br/chm/tabuas-de-mare-2027"
+          RESERVA = "https://www.marinha.mil.br/chm/sites/www.marinha.mil.br.chm/files/dados_de_mare/26%20-%20PORTO%20DE%20MACEI%C3%93%20%28ESTADO%20DE%20ALAGOAS%29%20-%202027_0.pdf"
+          MESES = "janeiro fevereiro marco abril maio junho julho agosto setembro outubro novembro dezembro".split()
+
+          CTX = ssl.create_default_context()
+          CTX.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN   # exige chegar até uma raiz conhecida
+
+          class Segue(urllib.request.HTTPRedirectHandler):
+              ultimo = None
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  Segue.ultimo = newurl
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          def completa_cadeia(url):
+              # O site da Marinha não envia o certificado intermediário. Busca-o no endereço que o próprio
+              # certificado informa (como os navegadores fazem). A verificação continua ligada: o
+              # intermediário só vale se levar a uma autoridade raiz que o sistema já conhece.
+              u = urllib.parse.urlparse(url)
+              if not ("." + (u.hostname or "")).endswith(".marinha.mil.br") and "TESTE_CA" not in os.environ:
+                  raise SystemExit("ERRO: endereço inesperado: " + url)
+              pem = ssl.get_server_certificate((u.hostname, u.port or 443), timeout=60)
+              for _ in range(3):
+                  info = subprocess.run(["openssl", "x509", "-noout", "-text"], input=pem.encode(), capture_output=True, check=True).stdout.decode("utf-8", "replace")
+                  print("Certificado:", *re.findall(r"(?:Issuer|Subject): .*", info), sep="\n  ")
+                  m = re.search(r"CA Issuers - URI:(http://\S+)", info)
+                  if not m:
+                      break
+                  with urllib.request.urlopen(m[1], timeout=60) as f:
+                      b = f.read()
+                  if b.lstrip().startswith(b"-----BEGIN CERTIFICATE"):
+                      pem = b.decode("ascii")
+                  else:
+                      r = subprocess.run(["openssl", "x509", "-inform", "DER"], input=b, capture_output=True)
+                      if r.returncode:
+                          r = subprocess.run(["openssl", "pkcs7", "-inform", "DER", "-print_certs"], input=b, capture_output=True, check=True)
+                      pem = r.stdout.decode("ascii", "replace")
+                  CTX.load_verify_locations(cadata=pem)
+
+          def baixa(url):
+              r = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; roteiro-maceio-2027)"})
+              for vez in range(5):
+                  Segue.ultimo = url
+                  try:
+                      ab = urllib.request.build_opener(Segue, urllib.request.HTTPSHandler(context=CTX))
+                      with ab.open(r, timeout=60) as f:
+                          return f.read()
+                  except urllib.error.URLError as e:
+                      if vez == 4 or isinstance(e, urllib.error.HTTPError):
+                          raise
+                      if isinstance(e.reason, ssl.SSLCertVerificationError):
+                          completa_cadeia(Segue.ultimo)
+                      else:   # servidor fora do ar por instantes: espera e tenta de novo
+                          print("Sem conexão com", urllib.parse.urlparse(Segue.ultimo).hostname, "-", e.reason)
+                          time.sleep(20 * (vez + 1))
+
+          def acha_pdf():
+              try:
+                  html = baixa(PAGINA).decode("utf-8", "replace")
+                  for h in re.findall(r'href="([^"]+\.pdf[^"]*)"', html, re.I):
+                      u = urllib.parse.urljoin(PAGINA, h.replace("&amp;", "&"))
+                      n = urllib.parse.unquote(u).upper()
+                      if "MACEI" in n and "2027" in n and (urllib.parse.urlparse(u).hostname or "").endswith("marinha.mil.br"):
+                          return urllib.parse.quote(u, safe=":/?&=%()#")
+              except Exception as e:
+                  print("Aviso: não li a página da Marinha:", e)
+              return RESERVA
+
+          # separa o que o PDF gruda quando as colunas ficam apertadas: "DOM1110", "11100.12", "240504"
+          PEDACO = re.compile(r"[^\W\d_]+|[-−]?\d[.,]\d\d(?!\d)|\d\d(?=\d{4}(?:\D|$|\d[.,]))|\d{4}|\d+|\S")
+
+          def palavras(pg):
+              for x in pg.extract_words(keep_blank_chars=False, return_chars=True):
+                  cs = [c for c in x["chars"] if len(c["text"]) == 1]
+                  t = "".join(c["text"] for c in cs)
+                  if t != x["text"]:
+                      yield x
+                      continue
+                  for m in PEDACO.finditer(t):
+                      q = cs[m.start():m.end()]
+                      yield {"text": m[0], "x0": q[0]["x0"], "x1": q[-1]["x1"], "top": x["top"], "bottom": x["bottom"]}
+
+          def sem_acento(t):
+              return unicodedata.normalize("NFD", t).encode("ascii", "ignore").decode().lower()
+
+          def le(pdf):
+              # cada página traz 4 meses lado a lado; cada mês tem duas colunas de dias
+              out = {}
+              with pdfplumber.open(io.BytesIO(pdf)) as d:
+                  for pg in d.pages:
+                      w = list(palavras(pg))
+                      cab = [(MESES.index(sem_acento(x["text"])) + 1, (x["x0"] + x["x1"]) / 2, x["bottom"]) for x in w if sem_acento(x["text"]) in MESES]
+                      if len(cab) < 2:
+                          continue
+                      texto = pg.extract_text() or ""
+                      if "2027" not in texto or "MACEI" not in texto.upper():
+                          raise SystemExit("ERRO: o PDF não é de Maceió 2027")
+                      cab.sort(key=lambda c: c[1])
+                      topo = max(c[2] for c in cab)
+                      meio = [(a[1] + b[1]) / 2 for a, b in zip(cab, cab[1:])]
+                      for k, (mes, _, _) in enumerate(cab):
+                          x0 = meio[k - 1] if k else -1
+                          x1 = meio[k] if k < len(meio) else 1e9
+                          col = [x for x in w if x0 <= x["x0"] < x1 and x["top"] > topo]
+                          dias = [x for x in col if re.fullmatch(r"\d\d", x["text"]) and 1 <= int(x["text"]) <= 31]
+                          alt = [x for x in col if re.fullmatch(r"[-−]?\d[.,]\d\d", x["text"])]
+                          for h in (x for x in col if re.fullmatch(r"\d{4}", x["text"])):
+                              a = [x for x in alt if abs(x["top"] - h["top"]) < 3 and 0 < x["x0"] - h["x0"] < 60]
+                              r = [x for x in dias if 0 < h["x0"] - x["x0"] < 60 and x["top"] <= h["top"] + 4]
+                              if not a or not r:
+                                  print("Sobrou:", mes, h["text"], round(h["x0"]), round(h["top"]))
+                                  continue
+                              a, r = min(a, key=lambda x: x["x0"]), max(r, key=lambda x: (x["top"], x["x0"]))
+                              out.setdefault(f"2027-{mes:02d}-{int(r['text']):02d}", []).append([h["text"][:2] + ":" + h["text"][2:], float(a["text"].replace(",", ".").replace("−", "-"))])
+              return {d: sorted(out[d]) for d in sorted(out)}
+
+          mi = lambda h: int(h[:2]) * 60 + int(h[3:])
+          def confere(t, base):
+              erros = []
+              todos = [(dt.date(2027, 1, 1) + dt.timedelta(n)).isoformat() for n in range(365)]
+              if list(t) != todos:
+                  erros.append(f"dias que faltam ou sobram: {sorted(set(todos) ^ set(t))[:12]}")
+              seq = []
+              for n, d in enumerate(todos):
+                  l = t.get(d, [])
+                  if not 3 <= len(l) <= 5:
+                      erros.append(f"{d} tem {len(l)} marés: {l}")
+                  for h, y in l:
+                      if not (re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", h) and -1 <= y <= 4):
+                          erros.append(f"valor estranho em {d}: {h} {y}")
+                      else:
+                          seq.append((n * 1440 + mi(h), y, d, h))
+                  # mudança oficial costuma ser pequena; diferença grande é sinal de leitura errada
+                  for h, y in l:
+                      if d in base and 60 < mi(h) < 1380 and not any(abs(mi(h) - mi(a)) <= 60 and abs(y - b) <= .5 for a, b in base[d]):
+                          erros.append(f"{d} {h} {y} está longe demais da tábua conhecida")
+              # o ano inteiro precisa alternar alta e baixa, com 4 a 9 horas entre elas
+              for a, b in zip(seq, seq[1:]):
+                  if not 200 <= b[0] - a[0] <= 560:
+                      erros.append(f"intervalo estranho: {a[2]} {a[3]} e {b[2]} {b[3]}")
+              for a, b, c in zip(seq, seq[1:], seq[2:]):
+                  if (b[1] - a[1]) * (c[1] - b[1]) >= 0:
+                      erros.append(f"não alterna alta e baixa: {a[2]} {a[3]} {a[1]}, {b[3]} {b[1]}, {c[3]} {c[1]}")
+              if erros:
+                  print("\n".join(erros[:60]))
+                  raise SystemExit(f"ERRO: {len(erros)} problemas na leitura. Nada foi gravado.")
+
+          BASE = json.loads("""{"2027-01-20":[["01:53",1.84],["08:08",0.36],["14:08",1.91],["20:38",0.1]],"2027-01-21":[["02:49",1.99],["09:01",0.24],["15:01",2.08],["21:27",-0.04]],"2027-01-22":[["03:36",2.1],["09:47",0.15],["15:49",2.22],["22:16",-0.11]],"2027-01-23":[["04:21",2.16],["10:29",0.11],["16:32",2.29],["23:01",-0.11]],"2027-01-24":[["05:04",2.15],["11:10",0.12],["17:17",2.29],["23:44",-0.02]],"2027-01-25":[["05:46",2.09],["11:51",0.19],["18:02",2.21]],"2027-01-26":[["00:23",0.13],["06:27",1.98],["12:29",0.3],["18:46",2.06]],"2027-01-27":[["01:04",0.31],["07:06",1.84],["13:08",0.44],["19:31",1.88]],"2027-01-28":[["01:47",0.5],["07:49",1.69],["13:59",0.59],["20:16",1.69]],"2027-01-29":[["02:38",0.68],["08:42",1.55],["15:01",0.71],["21:19",1.51]]}""")
+
+          def main(saida="mares.json"):
+              url = sys.argv[1] if len(sys.argv) > 1 else acha_pdf()
+              sys.stdout.reconfigure(line_buffering=True)
+              print("PDF:", url)
+              novo = le(open(url, "rb").read() if os.path.exists(url) else baixa(url))
+              confere(novo, BASE)
+              try:
+                  ant = json.load(open(saida, encoding="utf-8"))
+              except Exception:
+                  ant = {"mares": BASE, "mudou": None}
+              agora = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              dif = [d for d in novo if d in ant["mares"] and novo[d] != ant["mares"][d]]
+              json.dump({"fonte": "Marinha do Brasil (CHM/DHN), Porto de Maceió", "pdf": url, "conferido": agora, "mudou": agora if dif else ant.get("mudou"), "mares": novo}, open(saida, "w", encoding="utf-8"), ensure_ascii=False)
+              print("Mudou em:", ", ".join(dif) if dif else "nada mudou")
+
+          main()
+          FIM_DO_SCRIPT
+          python /tmp/tabua.py
+      - name: Salvar no repositório
+        run: |
+          git config user.name 'marés automáticas'
+          git config user.email 'actions@users.noreply.github.com'
+          git add mares.json
+          git commit -m 'Tábua de marés conferida'
+          git pull --rebase
+          git push
